@@ -63,6 +63,8 @@ class NandClient:
         magic, rseq, rc, dlen, r4, r5, r6, r7 = struct.unpack("<8I", buf[:32])
         if magic != RSP_MAGIC or rseq != seq:
             raise RuntimeError(f"Bad response magic=0x{magic:08x} seq={rseq} (expected {seq})")
+        if dlen > 2016:
+            raise RuntimeError(f"Invalid response dlen={dlen} (> 2016)")
 
         total = 32 + dlen
         while len(buf) < total:
@@ -70,6 +72,8 @@ class NandClient:
             if not chunk:
                 break
             buf.extend(chunk)
+        if len(buf) < total:
+            raise RuntimeError(f"Truncated bulk-IN payload: got {len(buf) - 32}/{dlen} bytes")
 
         return {
             "rc": rc if rc < 0x80000000 else rc - 0x100000000,
@@ -87,15 +91,17 @@ class NandClient:
             raise RuntimeError(f"SRAM payload ping failed: rc={r['rc']}")
         return r
 
-    def read_id(self, addr: int = 0x00, ce: int = 0) -> bytes:
-        r = self.cmd(OP_READ_ID, addr, ce)
+    def read_id(self, addr: int = 0x00, length: int = 8, ce: int = 0) -> bytes:
+        if not (1 <= length <= 64):
+            raise ValueError(f"OP_READ_ID length must be 1..64, got {length}")
+        r = self.cmd(OP_READ_ID, addr, length, ce)
         if r["rc"] != 0:
             raise RuntimeError(f"OP_READ_ID(0x{addr:02x}) failed: rc={r['rc']}")
         return r["data"]
 
     def verify_nand_chip(self) -> Tuple[bytes, bytes]:
-        jedec = self.read_id(0x00)
-        onfi = self.read_id(0x20)
+        jedec = self.read_id(0x00, length=8)
+        onfi = self.read_id(0x20, length=4)
         if not jedec.startswith(EXPECTED_JEDEC_PREFIX) or not onfi.startswith(b"ONFI"):
             raise RuntimeError(
                 f"Unsupported NAND flash! JEDEC={jedec.hex()} ONFI={onfi!r} "
@@ -165,7 +171,8 @@ class NandClient:
         return bytes(data), ecc_list, u0_list, u1_list
 
     def _load_sector_buf(self, sector_1024: bytes) -> None:
-        assert len(sector_1024) == 1024
+        if len(sector_1024) != 1024:
+            raise ValueError(f"Expected 1024-byte sector, got {len(sector_1024)}")
         last_r4 = 0
         for off in range(0, 1024, 256):
             r = self.cmd(OP_LOAD_CHUNK, off, 256, 0, 0, 0, payload=sector_1024[off : off + 256])
@@ -179,8 +186,10 @@ class NandClient:
             )
 
     def erase_block(self, blk: int) -> int:
-        if blk < 48:
-            raise ValueError(f"Refusing to erase protected bootloader/FTL block {blk} (< 48)")
+        if not (48 <= blk < 2048):
+            raise ValueError(
+                f"Refusing to erase out-of-range/protected block {blk} (must be 48..2047)"
+            )
         r = self.cmd(OP_ERASE_BLOCK, blk, UNLOCK_MAGIC)
         if r["rc"] != 0:
             raise RuntimeError(f"OP_ERASE_BLOCK blk={blk} failed: rc={r['rc']} status=0x{r['r4']:08x}")
@@ -198,10 +207,15 @@ class NandClient:
         scram: int = 1,
         oob_stride: int = 78,
     ) -> int:
+        if row < 0 or row >= 2048 * 256:
+            raise ValueError(f"Refusing to program out-of-range row {row}")
         blk = row // 256
-        if blk < 48:
-            raise ValueError(f"Refusing to program protected block {blk} (< 48)")
-        assert len(page_8192) == 8192
+        if not (48 <= blk < 2048):
+            raise ValueError(
+                f"Refusing to program out-of-range/protected block {blk} (must be 48..2047)"
+            )
+        if len(page_8192) != 8192:
+            raise ValueError(f"Expected 8192-byte page, got {len(page_8192)}")
         r0 = self.cmd(OP_PROG_PAGE_START, row, UNLOCK_MAGIC)
         if r0["rc"] != 0:
             raise RuntimeError(f"OP_PROG_PAGE_START row={row} failed: rc={r0['rc']}")

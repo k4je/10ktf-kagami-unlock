@@ -5,6 +5,11 @@ dist/
 build/
 .venv/
 kagami_backups/
+blk_*.bin
+backup_manifest.json
+firmware_payload/nand_probe.bin
+.env
+.env.*
 *.o
 *.elf
 *.map

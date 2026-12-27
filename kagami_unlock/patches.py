@@ -5,6 +5,8 @@ import struct
 from typing import Dict, List, Tuple
 
 CONFIG_SIZE = 30720
+MIN_SLIDE_INTERVAL_SEC = 1
+MAX_SLIDE_INTERVAL_SEC = 3600
 
 # Unique 24-byte anchor at desktop.apm file offset 0x2f4 (VMA 0x47c00274: function prologue)
 DESKTOP_ANCHOR_OFFSET = 0x2F4
@@ -58,6 +60,15 @@ def patch_config_bin(orig_cfg: bytes, slide_interval_sec: int = 6) -> Tuple[byte
 
     Returns (patched_bytes, changed).
     """
+    if (
+        isinstance(slide_interval_sec, bool)
+        or not isinstance(slide_interval_sec, int)
+        or not (MIN_SLIDE_INTERVAL_SEC <= slide_interval_sec <= MAX_SLIDE_INTERVAL_SEC)
+    ):
+        raise ValueError(
+            f"slide_interval_sec must be an integer between {MIN_SLIDE_INTERVAL_SEC} and "
+            f"{MAX_SLIDE_INTERVAL_SEC}, got {slide_interval_sec!r}"
+        )
     hdr0, sum0, entries = parse_config_entries(orig_cfg)
     if hdr0[1] != sum0:
         raise ValueError(f"Original CONFIG.BIN checksum invalid: 0x{hdr0[1]:08x} != 0x{sum0:08x}")
@@ -87,7 +98,8 @@ def patch_config_bin(orig_cfg: bytes, slide_interval_sec: int = 6) -> Tuple[byte
     patched_bytes = bytes(patched)
 
     hdr1, sum1, _ = parse_config_entries(patched_bytes)
-    assert hdr1[1] == sum1 == new_sum
+    if not (hdr1[1] == sum1 == new_sum):
+        raise RuntimeError("Patched CONFIG.BIN checksum verification failed")
     return patched_bytes, changed
 
 
@@ -96,6 +108,13 @@ def patch_desktop_apm_in_superblock(sb: bytearray, desktop_sb_offset: int) -> bo
 
     Returns True if patched, False if already patched. Raises ValueError if firmware differs.
     """
+    if desktop_sb_offset < 0:
+        raise ValueError("desktop.apm offset out of superblock bounds")
+    for vma, _orig_word, _new_word, _ in DESKTOP_PATCHES:
+        foff = vma - 0x47C00000 + 0x80
+        if desktop_sb_offset + foff + 4 > len(sb):
+            raise ValueError("desktop.apm offset out of superblock bounds")
+
     already_patched = True
     matches_stock = True
     for vma, orig_word, new_word, _ in DESKTOP_PATCHES:

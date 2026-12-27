@@ -1,6 +1,7 @@
 """Actions Semiconductor ATJ229R2 (0x5009) ADFU Boot ROM protocol."""
 from __future__ import annotations
 
+import hashlib
 import pathlib
 import struct
 import time
@@ -27,6 +28,7 @@ GETINFO_CBW = bytes.fromhex(
 EXPECTED_ATJ229R2_ID = bytes.fromhex("004341444655445009460000000000000000")
 
 PAYLOAD_PATH = pathlib.Path(__file__).resolve().parent / "payload" / "nand_probe.encoded.bin"
+EXPECTED_PAYLOAD_SHA256 = "be680e7643e72740ce80a9f1ab54297acc16611b006942977cb3a5cf5869d9d6"
 
 
 class AdfuError(RuntimeError):
@@ -122,12 +124,21 @@ def upload_sram_payload(
     dev: ActionsDeviceInfo,
     payload_path: Optional[pathlib.Path] = None,
     timeout_ms: int = 5000,
+    expected_sha256: Optional[str] = None,
 ) -> bytes:
     """Verify ATJ229R2 Boot ROM identity, upload SRAM payload, execute it, and return KAGNAND1 greeting."""
     path = payload_path or PAYLOAD_PATH
+    if payload_path is None and expected_sha256 is None:
+        expected_sha256 = EXPECTED_PAYLOAD_SHA256
     encoded = path.read_bytes()
     if len(encoded) % 512 != 0 or not (512 <= len(encoded) <= 65536):
         raise AdfuError(f"Invalid SRAM payload size: {len(encoded)}")
+    if expected_sha256 is not None:
+        actual = hashlib.sha256(encoded).hexdigest()
+        if actual != expected_sha256.lower():
+            raise AdfuError(
+                f"SRAM payload SHA-256 mismatch: got {actual}, expected {expected_sha256.lower()}"
+            )
 
     with UsbTransport(dev) as usb:
         # 1. Verify Boot ROM 0xCC identity strictly

@@ -202,7 +202,8 @@ class UsbTransport:
         if self.info.backend == "linux":
             import fcntl
 
-            assert self._fd is not None
+            if self._fd is None:
+                raise RuntimeError("USB transport is not open")
             buf = (ctypes.c_ubyte * len(data))(*data)
             xfer = _UsbdevfsBulktransfer(
                 ep=EP_OUT, len=len(data), timeout=timeout_ms, data=ctypes.addressof(buf)
@@ -215,12 +216,15 @@ class UsbTransport:
         if self.info.backend == "linux":
             import fcntl
 
-            assert self._fd is not None
+            if self._fd is None:
+                raise RuntimeError("USB transport is not open")
             buf = (ctypes.c_ubyte * length)()
             xfer = _UsbdevfsBulktransfer(
                 ep=EP_IN, len=length, timeout=timeout_ms, data=ctypes.addressof(buf)
             )
             ret = int(fcntl.ioctl(self._fd, USBDEVFS_BULK, xfer))
+            if ret < 0:
+                raise OSError(f"USB bulk_in returned error {ret}")
             return bytes(buf[:ret])
 
         return bytes(self._pyusb_dev.read(EP_IN, length, timeout=timeout_ms))

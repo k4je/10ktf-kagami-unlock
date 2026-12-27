@@ -75,13 +75,28 @@
     }
   }
 
+  function sanitizeFileStem(rawName) {
+    const withoutExt = String(rawName || "").replace(/\.[^.]+$/, "");
+    const cleaned = withoutExt
+      .replace(/[\/\\]/g, "_")
+      .replace(/[\x00-\x1f\x7f]/g, "")
+      .replace(/[:*?"<>|]/g, "_")
+      .replace(/\.{2,}/g, ".")
+      .replace(/^[.\s]+|[.\s]+$/g, "")
+      .slice(0, 80);
+    return cleaned || "photo";
+  }
+
   function renderThumbs() {
     photoCount.textContent = String(photos.length);
     if (photos.length === 0) {
-      thumbList.innerHTML = '<p class="muted">No photos loaded yet.</p>';
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = "No photos loaded yet.";
+      thumbList.replaceChildren(empty);
       return;
     }
-    thumbList.innerHTML = "";
+    thumbList.replaceChildren();
     photos.forEach((item, idx) => {
       const div = document.createElement("div");
       div.className = "thumb-item" + (idx === activeIdx ? " active" : "");
@@ -121,7 +136,11 @@
       const url = URL.createObjectURL(file);
       const img = new Image();
       img.onload = () => {
-        const stem = file.name.replace(/\.[^.]+$/, "");
+        if (!img.naturalWidth || !img.naturalHeight) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        const stem = sanitizeFileStem(file.name);
         photos.push({
           id: nextId++,
           name: `${stem}_1080.jpg`,
@@ -135,18 +154,25 @@
         renderThumbs();
         renderPreview();
       };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+      };
       img.src = url;
     });
   }
 
   function exportItemBlob(item) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const outCanvas = document.createElement("canvas");
       outCanvas.width = OUTPUT_SIZE;
       outCanvas.height = OUTPUT_SIZE;
       const outCtx = outCanvas.getContext("2d");
       renderToContext(outCtx, item, OUTPUT_SIZE);
-      outCanvas.toBlob((blob) => resolve(blob), "image/jpeg", JPEG_QUALITY);
+      outCanvas.toBlob(
+        (blob) => (blob ? resolve(blob) : reject(new Error("JPEG export failed"))),
+        "image/jpeg",
+        JPEG_QUALITY
+      );
     });
   }
 
@@ -158,7 +184,7 @@
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 
   // Minimal zero-dependency STORE ZIP builder (JPEGs are already compressed)
@@ -192,6 +218,7 @@
       const lv = new DataView(lh);
       lv.setUint32(0, 0x04034b50, true);
       lv.setUint16(4, 20, true);
+      lv.setUint16(6, 0x0800, true);
       lv.setUint16(8, 0, true);
       lv.setUint32(14, crc, true);
       lv.setUint32(18, data.length, true);
@@ -205,6 +232,7 @@
       cv.setUint32(0, 0x02014b50, true);
       cv.setUint16(4, 20, true);
       cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0x0800, true);
       cv.setUint32(16, crc, true);
       cv.setUint32(20, data.length, true);
       cv.setUint32(24, data.length, true);
@@ -330,8 +358,15 @@
   btnDownloadOne.addEventListener("click", async () => {
     const item = photos[activeIdx];
     if (!item) return;
-    const blob = await exportItemBlob(item);
-    triggerDownload(blob, item.name);
+    btnDownloadOne.disabled = true;
+    try {
+      const blob = await exportItemBlob(item);
+      triggerDownload(blob, item.name);
+    } catch (err) {
+      console.error(err);
+    } finally {
+      btnDownloadOne.disabled = !photos[activeIdx];
+    }
   });
 
   btnDownloadAll.addEventListener("click", async () => {
@@ -351,9 +386,11 @@
       }
       const zipBlob = buildZip(entries);
       triggerDownload(zipBlob, "kagami_photos_1080.zip");
+    } catch (err) {
+      console.error(err);
     } finally {
       btnDownloadAll.textContent = "Download All (.zip)";
-      btnDownloadAll.disabled = false;
+      btnDownloadAll.disabled = !photos.length;
     }
   });
 

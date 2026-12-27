@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
+import math
+import os
 import pathlib
 import sys
 import time
@@ -11,25 +14,158 @@ from typing import Dict, List, Tuple
 
 from . import __version__
 from .adfu import upload_sram_payload, wait_for_adfu
-from .ftl import PAGE_SIZE, PAGES_PER_BLOCK, BlockDump, discover_ftl
+from .ftl import MIN_SAFE_BLOCK, PAGE_SIZE, PAGES_PER_BLOCK, TOTAL_BLOCKS, BlockDump, discover_ftl
 from .nand_client import NandClient
-from .patches import patch_config_bin, patch_desktop_apm_in_superblock
+from .patches import (
+    MAX_SLIDE_INTERVAL_SEC,
+    MIN_SLIDE_INTERVAL_SEC,
+    patch_config_bin,
+    patch_desktop_apm_in_superblock,
+)
 from .usb_transport import PID_ADFU, PID_NORMAL, find_actions_devices
 
 
+def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _save_backup(backup_dir: pathlib.Path, dumps: Dict[int, BlockDump], meta: dict) -> None:
+    if backup_dir.exists() and any(backup_dir.iterdir()):
+        raise FileExistsError(f"Refusing to overwrite non-empty backup directory: {backup_dir}")
     backup_dir.mkdir(parents=True, exist_ok=True)
     manifest = dict(meta)
     manifest["blocks"] = {}
     for blk, dump in sorted(dumps.items()):
         bin_name = f"blk_{blk}.bin"
-        (backup_dir / bin_name).write_bytes(b"".join(dump.pages))
+        raw_bytes = b"".join(dump.pages)
+        _atomic_write_bytes(backup_dir / bin_name, raw_bytes)
         manifest["blocks"][str(blk)] = {
             "file": bin_name,
             "num_pages": len(dump.pages),
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
             "udata": [[u0, u1] for (u0, u1) in dump.udata],
         }
-    (backup_dir / "backup_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    _atomic_write_bytes(
+        backup_dir / "backup_manifest.json",
+        (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
+    )
+
+
+def _load_and_validate_backup(
+    backup_dir: pathlib.Path,
+) -> Tuple[dict, List[Tuple[int, List[bytes], List[Tuple[int, int]]]], bool]:
+    resolved_dir = backup_dir.resolve()
+    manifest_path = (resolved_dir / "backup_manifest.json").resolve()
+    if not manifest_path.is_relative_to(resolved_dir) or not manifest_path.is_file():
+        raise FileNotFoundError(f"Backup manifest not found: {backup_dir / 'backup_manifest.json'}")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid backup_manifest.json: root must be a JSON object")
+
+    blocks = manifest.get("blocks")
+    if not isinstance(blocks, dict) or not blocks:
+        raise ValueError("Invalid backup_manifest.json: 'blocks' must be a non-empty object")
+
+    validated_blocks: List[Tuple[int, List[bytes], List[Tuple[int, int]]]] = []
+    has_all_hashes = True
+
+    def _parse_blk_key(key: str) -> int:
+        try:
+            return int(key)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid block key in manifest: {key!r}") from exc
+
+    for blk_str, info in sorted(blocks.items(), key=lambda kv: _parse_blk_key(kv[0])):
+        blk = _parse_blk_key(blk_str)
+        if not (MIN_SAFE_BLOCK <= blk < TOTAL_BLOCKS):
+            raise ValueError(
+                f"Refusing backup with out-of-range/protected block {blk} "
+                f"(must be {MIN_SAFE_BLOCK}..{TOTAL_BLOCKS - 1})"
+            )
+        if not isinstance(info, dict):
+            raise ValueError(f"Invalid metadata entry for block {blk}")
+
+        file_name = info.get("file")
+        if not isinstance(file_name, str) or not file_name:
+            raise ValueError(f"Missing or invalid file name for block {blk}")
+
+        block_path = (resolved_dir / file_name).resolve()
+        if (
+            not block_path.is_relative_to(resolved_dir)
+            or block_path == resolved_dir
+            or not block_path.is_file()
+        ):
+            raise ValueError(f"Backup file path escapes directory or is missing for block {blk}: {file_name}")
+
+        num_pages = info.get("num_pages")
+        if (
+            isinstance(num_pages, bool)
+            or not isinstance(num_pages, int)
+            or not (1 <= num_pages <= PAGES_PER_BLOCK)
+        ):
+            raise ValueError(
+                f"Invalid num_pages for block {blk}: {num_pages!r} (must be 1..{PAGES_PER_BLOCK})"
+            )
+
+        raw = block_path.read_bytes()
+        expected_len = num_pages * PAGE_SIZE
+        if len(raw) != expected_len:
+            raise ValueError(
+                f"Size mismatch for block {blk} ({file_name}): got {len(raw)} bytes, expected {expected_len}"
+            )
+
+        if "sha256" in info:
+            expected_sha = info["sha256"]
+            if not isinstance(expected_sha, str):
+                raise ValueError(f"Invalid sha256 value for block {blk}: {expected_sha!r}")
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if actual_sha != expected_sha.lower():
+                raise ValueError(
+                    f"SHA-256 mismatch for block {blk} ({file_name}): "
+                    f"got {actual_sha}, expected {expected_sha.lower()}"
+                )
+        else:
+            has_all_hashes = False
+
+        udata_raw = info.get("udata")
+        if not isinstance(udata_raw, list) or len(udata_raw) != num_pages:
+            raise ValueError(
+                f"Invalid udata array for block {blk}: expected list of length {num_pages}"
+            )
+
+        udata: List[Tuple[int, int]] = []
+        for idx, pair in enumerate(udata_raw):
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError(f"Invalid udata entry for block {blk} page {idx}: {pair!r}")
+            u0, u1 = pair
+            if (
+                isinstance(u0, bool)
+                or not isinstance(u0, int)
+                or not (0 <= u0 <= 0xFFFFFFFF)
+                or isinstance(u1, bool)
+                or not isinstance(u1, int)
+                or not (0 <= u1 <= 0xFFFFFFFF)
+            ):
+                raise ValueError(f"Out-of-range udata value for block {blk} page {idx}: {pair!r}")
+            udata.append((u0, u1))
+
+        pages = [raw[i * PAGE_SIZE : (i + 1) * PAGE_SIZE] for i in range(num_pages)]
+        validated_blocks.append((blk, pages, udata))
+
+    return manifest, validated_blocks, has_all_hashes
 
 
 def _run_unused_block_selftest(c: NandClient, test_blk: int, sample_page: bytes, sample_u0: int, sample_u1: int) -> None:
@@ -58,7 +194,15 @@ def _run_unused_block_selftest(c: NandClient, test_blk: int, sample_page: bytes,
 def _program_and_verify_block(
     c: NandClient, blk: int, pages: List[bytes], udata: List[Tuple[int, int]]
 ) -> None:
-    assert len(pages) == len(udata) and len(pages) > 0
+    if not (MIN_SAFE_BLOCK <= blk < TOTAL_BLOCKS):
+        raise ValueError(
+            f"Refusing to program out-of-range/protected block {blk} "
+            f"(must be {MIN_SAFE_BLOCK}..{TOTAL_BLOCKS - 1})"
+        )
+    if not (1 <= len(pages) <= PAGES_PER_BLOCK):
+        raise ValueError(f"Invalid page count for blk {blk}: {len(pages)}")
+    if len(pages) != len(udata):
+        raise ValueError(f"Page/UDATA count mismatch for blk {blk}: {len(pages)} != {len(udata)}")
     t0 = time.monotonic()
     base_row = blk * PAGES_PER_BLOCK
     st_e = c.erase_block(blk)
@@ -230,10 +374,16 @@ def cmd_unlock(args: argparse.Namespace) -> int:
 
 def cmd_restore(args: argparse.Namespace) -> int:
     backup_dir = pathlib.Path(args.backup_dir)
-    manifest_path = backup_dir / "backup_manifest.json"
-    if not manifest_path.is_file():
-        raise SystemExit(f"Backup manifest not found: {manifest_path}")
-    manifest = json.loads(manifest_path.read_text())
+    try:
+        manifest, validated_blocks, has_all_hashes = _load_and_validate_backup(backup_dir)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+    if not has_all_hashes:
+        print(
+            "Warning: this backup manifest does not include SHA-256 hashes (legacy format).",
+            flush=True,
+        )
 
     dev = wait_for_adfu(poll_timeout_s=args.timeout)
     print(f"Uploading SRAM payload to {dev.usb_path}...", flush=True)
@@ -241,20 +391,43 @@ def cmd_restore(args: argparse.Namespace) -> int:
 
     with NandClient(dev) as c:
         c.ping()
-        c.verify_nand_chip()
+        jedec, _ = c.verify_nand_chip()
+        manifest_jedec = manifest.get("jedec")
+        if manifest_jedec is not None and str(manifest_jedec).lower() != jedec.hex().lower():
+            raise RuntimeError(
+                f"Backup JEDEC ID ({manifest_jedec}) does not match connected NAND "
+                f"({jedec.hex()})! Refusing to restore."
+            )
         print(f"\n=== Restoring Backup from {backup_dir.resolve()} ===", flush=True)
-        for blk_str, info in sorted(manifest["blocks"].items(), key=lambda kv: int(kv[0])):
-            blk = int(blk_str)
-            raw = (backup_dir / info["file"]).read_bytes()
-            num_pages = int(info["num_pages"])
-            assert len(raw) == num_pages * PAGE_SIZE
-            pages = [raw[i * PAGE_SIZE : (i + 1) * PAGE_SIZE] for i in range(num_pages)]
-            udata = [(int(u0), int(u1)) for (u0, u1) in info["udata"]]
+        for blk, pages, udata in validated_blocks:
             _program_and_verify_block(c, blk, pages, udata)
 
         print("\nRestore verified 100%! Rebooting Kagami...", flush=True)
         c.wdt_reboot()
     return 0
+
+
+def _positive_timeout(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid timeout: {value!r}") from exc
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError(f"Timeout must be a positive finite number, got {value!r}")
+    return parsed
+
+
+def _slide_interval_arg(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Invalid slide interval: {value!r}") from exc
+    if not (MIN_SLIDE_INTERVAL_SEC <= parsed <= MAX_SLIDE_INTERVAL_SEC):
+        raise argparse.ArgumentTypeError(
+            f"Slide interval must be between {MIN_SLIDE_INTERVAL_SEC} and "
+            f"{MAX_SLIDE_INTERVAL_SEC} seconds, got {parsed}"
+        )
+    return parsed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -270,19 +443,24 @@ def main(argv: list[str] | None = None) -> int:
 
     p_backup = sub.add_parser("backup", help="Read-only backup of /mnt/diskc and /mnt/diska NAND blocks")
     p_backup.add_argument("-o", "--output", help="Output backup directory (default: kagami_backups/<timestamp>)")
-    p_backup.add_argument("--timeout", type=float, default=60.0, help="Seconds to wait for Kagami USB")
+    p_backup.add_argument("--timeout", type=_positive_timeout, default=60.0, help="Seconds to wait for Kagami USB")
     p_backup.add_argument("--reboot", action="store_true", help="Reboot back to normal mode after backup")
     p_backup.set_defaults(func=cmd_backup)
 
     p_unlock = sub.add_parser("unlock", help="Back up, self-test, unlock USB Mass Storage + fix desktop.apm, and reboot")
-    p_unlock.add_argument("--slide-interval", type=int, default=6, help="Photo slideshow interval in seconds (default: 6)")
+    p_unlock.add_argument(
+        "--slide-interval",
+        type=_slide_interval_arg,
+        default=6,
+        help=f"Photo slideshow interval in seconds ({MIN_SLIDE_INTERVAL_SEC}..{MAX_SLIDE_INTERVAL_SEC}, default: 6)",
+    )
     p_unlock.add_argument("--backup-dir", help="Directory to store mandatory pre-patch backup")
-    p_unlock.add_argument("--timeout", type=float, default=60.0, help="Seconds to wait for Kagami USB")
+    p_unlock.add_argument("--timeout", type=_positive_timeout, default=60.0, help="Seconds to wait for Kagami USB")
     p_unlock.set_defaults(func=cmd_unlock)
 
     p_restore = sub.add_parser("restore", help="Restore original NAND blocks from a previous backup directory")
     p_restore.add_argument("backup_dir", help="Path to backup directory containing backup_manifest.json")
-    p_restore.add_argument("--timeout", type=float, default=60.0, help="Seconds to wait for Kagami USB")
+    p_restore.add_argument("--timeout", type=_positive_timeout, default=60.0, help="Seconds to wait for Kagami USB")
     p_restore.set_defaults(func=cmd_restore)
 
     args = parser.parse_args(argv)
